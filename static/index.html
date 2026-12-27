@@ -268,19 +268,25 @@ async function shrinkIfNeeded(item){
   if(item.file.size <= LIMIT || !window.createImageBitmap) return;
   item.status = "uploading"; item.progress = 0; renderQueue();
   const note = document.querySelectorAll(".qitem .status")[state.queue.indexOf(item)];
-  if(note) note.textContent = "Compressing large photo…";
+  if(note) note.textContent = "Compressing large image…";
+  // Keep the original format: PNG stays PNG, WEBP stays WEBP, JPG stays JPG.
+  // Only the dimensions shrink until the file fits the server limit.
+  const type = ["image/png", "image/webp"].includes(item.file.type)
+    ? item.file.type : "image/jpeg";
+  const ext = type === "image/png" ? ".png" : type === "image/webp" ? ".webp" : ".jpg";
   try {
     const bmp = await createImageBitmap(item.file);
-    for(const [maxDim, quality] of [[2560,.85],[1920,.8],[1600,.75],[1280,.7]]){
+    const steps = [2560, 2048, 1600, 1280, 1024, 800, 640];
+    for(const maxDim of steps){
       const scale = Math.min(1, maxDim / Math.max(bmp.width, bmp.height));
       const canvas = document.createElement("canvas");
-      canvas.width = Math.round(bmp.width * scale);
-      canvas.height = Math.round(bmp.height * scale);
+      canvas.width = Math.max(1, Math.round(bmp.width * scale));
+      canvas.height = Math.max(1, Math.round(bmp.height * scale));
       canvas.getContext("2d").drawImage(bmp, 0, 0, canvas.width, canvas.height);
-      const blob = await new Promise(r => canvas.toBlob(r, "image/jpeg", quality));
-      if(blob && (blob.size <= LIMIT || maxDim === 1280)){
-        item.file = new File([blob], item.file.name.replace(/\.[^.]+$/, "") + ".jpg",
-                             { type: "image/jpeg" });
+      const blob = await new Promise(r => canvas.toBlob(r, type, 0.85));
+      if(blob && (blob.size <= LIMIT || maxDim === steps[steps.length - 1])){
+        item.file = new File([blob],
+          item.file.name.replace(/\.[^.]+$/, "") + ext, { type });
         break;
       }
     }
