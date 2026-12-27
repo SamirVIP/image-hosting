@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import hmac
+import time
 import json
 import io
 import ipaddress
@@ -226,6 +228,10 @@ class UrlUpload(BaseModel):
     version: str | None = None
 
 
+class LoginRequest(BaseModel):
+    password: str
+
+
 class SettingsUpdate(BaseModel):
     main_domain: str = ""
     default_version: str = Field(default="OB56")
@@ -242,6 +248,8 @@ def create_app(
     max_upload_mb: float | None = None,
     admin_token: str | None = None,
     blob_store: BlobStore | None = None,
+    site_password: str | None = None,
+    session_secret: str | None = None,
 ) -> FastAPI:
     # On Vercel the project filesystem is read-only except /tmp, and /tmp is
     # ephemeral: uploads survive only while the instance lives. Point
@@ -254,6 +262,14 @@ def create_app(
     )
     max_bytes = int((max_upload_mb or float(os.getenv("MAX_UPLOAD_MB", "20"))) * 1024 * 1024)
     token = (admin_token if admin_token is not None else os.getenv("ADMIN_TOKEN", "")).strip()
+    # Password gate for the dashboard/APIs (direct image links stay public).
+    password = (site_password if site_password is not None
+                else os.getenv("SITE_PASSWORD", "")).strip()
+    secret = (session_secret or os.getenv("SESSION_SECRET")
+              or f"image-hosting:{password}").encode()
+    SESSION_COOKIE = "imghost_session"
+    SESSION_SECONDS = 24 * 60 * 60  # remember login for 24 hours
+    _login_failures: dict[str, list[float]] = {}
     # Permanent shared storage when a Vercel Blob token is available.
     blob = blob_store
     if blob is None and os.getenv("BLOB_READ_WRITE_TOKEN"):
@@ -364,6 +380,26 @@ def create_app(
         if token and x_admin_token != token:
             raise HTTPException(401, "A valid admin token is required for this action.")
 
+    # -- password gate ------------------------------------------------------
+    def make_session() -> str:
+        expires = int(time.time()) + SESSION_SECONDS
+        sig = hmac.new(secret, str(expires).encode(), hashlib.sha256).hexdigest()
+        return f"{expires}.{sig}"
+
+    def is_authed(request: Request) -> bool:
+        if not password:
+            return True
+        cookie = request.cookies.get(SESSION_COOKIE, "")
+        expires, _, sig = cookie.partition(".")
+        if not expires.isdigit() or int(expires) < time.time():
+            return False
+        expected = hmac.new(secret, expires.encode(), hashlib.sha256).hexdigest()
+        return hmac.compare_digest(sig, expected)
+
+    def require_auth(request: Request) -> None:
+        if not is_authed(request):
+            raise HTTPException(401, "Password required. Please sign in.")
+
     # -- core save ---------------------------------------------------------
     def save_image(
         request: Request,
@@ -445,8 +481,38 @@ def create_app(
 
     # -- routes ------------------------------------------------------------
     @app.get("/", include_in_schema=False)
-    def index():
-        return FileResponse(STATIC_DIR / "index.html", media_type="text/html")
+    def index(request: Request):
+        page = "index.html" if is_authed(request) else "login.html"
+        return FileResponse(STATIC_DIR / page, media_type="text/html",
+                            headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/login")
+    def login(payload: LoginRequest, request: Request):
+        if not password:
+            return {"ok": True}
+        ip = request.client.host if request.client else "unknown"
+        now = time.time()
+        failures = [t for t in _login_failures.get(ip, []) if now - t < 300]
+        if len(failures) >= 10:
+            raise HTTPException(429, "Too many wrong attempts. Wait a few minutes.")
+        if not hmac.compare_digest(payload.password.strip(), password):
+            failures.append(now)
+            _login_failures[ip] = failures
+            raise HTTPException(401, "Wrong password. Try again.")
+        _login_failures.pop(ip, None)
+        response = JSONResponse({"ok": True})
+        proto = request.headers.get("x-forwarded-proto", request.url.scheme)
+        response.set_cookie(
+            SESSION_COOKIE, make_session(), max_age=SESSION_SECONDS, path="/",
+            httponly=True, samesite="lax", secure=(proto == "https"),
+        )
+        return response
+
+    @app.post("/api/logout")
+    def logout():
+        response = JSONResponse({"ok": True})
+        response.delete_cookie(SESSION_COOKIE, path="/")
+        return response
 
     @app.get("/api/health")
     def health():
@@ -454,6 +520,7 @@ def create_app(
 
     @app.get("/api/settings")
     def read_settings(request: Request):
+        require_auth(request)
         return {
             "main_domain": get_setting("main_domain") or env_domain,
             "effective_domain": effective_domain(request),
@@ -468,6 +535,7 @@ def create_app(
         request: Request,
         x_admin_token: str | None = Header(default=None),
     ):
+        require_auth(request)
         require_token(x_admin_token)
         set_setting("main_domain", normalize_domain(payload.main_domain))
         set_setting("default_version", sanitize_version(payload.default_version))
@@ -481,6 +549,7 @@ def create_app(
         version: str | None = Form(default=None),
         x_admin_token: str | None = Header(default=None),
     ):
+        require_auth(request)
         require_token(x_admin_token)
         if not files:
             raise HTTPException(400, "No files were uploaded.")
@@ -508,6 +577,7 @@ def create_app(
         request: Request,
         x_admin_token: str | None = Header(default=None),
     ):
+        require_auth(request)
         require_token(x_admin_token)
         url = payload.url.strip()
         data, final_url = b"", url
@@ -551,6 +621,7 @@ def create_app(
 
     @app.get("/api/images")
     def list_images(request: Request, limit: int = 100):
+        require_auth(request)
         if blob is not None:
             meta = {r["filename"]: r for r in read_index().get("images", [])}
             items = []
@@ -584,7 +655,9 @@ def create_app(
         return {"images": items}
 
     @app.delete("/api/images/{filename}")
-    def delete_image(filename: str, x_admin_token: str | None = Header(default=None)):
+    def delete_image(filename: str, request: Request,
+                     x_admin_token: str | None = Header(default=None)):
+        require_auth(request)
         require_token(x_admin_token)
         safe = Path(unquote(filename)).name
         if blob is not None:

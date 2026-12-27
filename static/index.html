@@ -86,6 +86,7 @@
   <header>
     <h1>Image <span>Hosting</span></h1>
     <p>Upload an image, get a direct link that opens the image itself. JPG · JPEG · PNG · WEBP</p>
+    <button class="ghost small" id="logoutBtn" style="margin-top:14px">Log out</button>
   </header>
 
   <div class="grid">
@@ -373,9 +374,15 @@ function showResults(items){
   $("#resultsCard").scrollIntoView({ behavior: "smooth", block: "nearest" });
 }
 
+$("#logoutBtn").onclick = async () => {
+  await fetch("/api/logout", { method: "POST" }).catch(() => {});
+  location.reload();
+};
+
 async function loadHistory(){
   try {
     const res = await fetch("/api/images");
+    if(res.status === 401){ location.reload(); return; }
     const { images } = await res.json();
     const box = $("#history");
     if(!images.length){ box.innerHTML = `<div class="empty">No images yet — upload your first one above.</div>`; return; }
@@ -393,7 +400,7 @@ async function loadHistory(){
         </div>
       </div>`).join("");
     box.querySelectorAll("[data-delete]").forEach(btn => btn.onclick = async () => {
-      if(!confirm(`Delete ${btn.dataset.delete}? Its links will stop working.`)) return;
+      if(!confirm(`Delete ${btn.dataset.delete} permanently? It will be removed from storage and its links will stop working.`)) return;
       const res = await fetch("/api/images/" + encodeURIComponent(btn.dataset.delete),
                                { method: "DELETE", headers: headers() });
       if(res.ok){ toast("Deleted"); loadHistory(); }

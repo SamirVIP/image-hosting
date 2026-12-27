@@ -198,3 +198,30 @@ def test_blob_storage_mode(tmp_path):
     assert c.get("/api/settings").json()["default_version"] == "OB57"
     assert c.delete("/api/images/Winterlands.png").status_code == 200
     assert c.get("/common/OB56/CSH/Winterlands.png").status_code == 403
+
+
+def test_password_gate(tmp_path):
+    app = create_app(storage_dir=tmp_path / "up", db_path=tmp_path / "db.sqlite",
+                     site_password="2511", session_secret="test-secret")
+    c = TestClient(app)
+    # Without login: login page only, dashboard/APIs hidden.
+    home = c.get("/")
+    assert "Enter the password" in home.text
+    assert "Upload images" not in home.text
+    png = make_image("PNG")
+    assert c.post("/api/upload", files=[("files", ("a.png", png, "image/png"))]).status_code == 401
+    assert c.get("/api/images").status_code == 401
+    assert c.get("/api/settings").status_code == 401
+    # Wrong password rejected, correct one sets a 24h cookie.
+    assert c.post("/api/login", json={"password": "0000"}).status_code == 401
+    res = c.post("/api/login", json={"password": "2511"})
+    assert res.status_code == 200
+    assert "max-age=86400" in res.headers["set-cookie"].lower()
+    assert "Upload images" in c.get("/").text
+    up = c.post("/api/upload", files=[("files", ("a.png", png, "image/png"))])
+    assert up.status_code == 200
+    # Direct links stay public (no cookie needed).
+    assert TestClient(app).get("/common/OB56/CSH/a.png").status_code == 200
+    # Logout locks it again.
+    c.post("/api/logout")
+    assert "Enter the password" in c.get("/").text
