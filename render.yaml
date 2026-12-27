@@ -1,0 +1,23 @@
+# Render Blueprint — https://render.com/docs/blueprint-spec
+# NOTE: image storage needs a persistent disk, which requires a paid
+# instance type on Render. On a free instance uploads are lost on restart.
+services:
+  - type: web
+    name: image-hosting
+    runtime: python
+    plan: starter
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    envVars:
+      - key: STORAGE_DIR
+        value: /var/data/uploads
+      - key: DB_PATH
+        value: /var/data/images.db
+      - key: MAIN_DOMAIN
+        sync: false # set to your public domain, e.g. https://cdn.example.com
+      - key: ADMIN_TOKEN
+        generateValue: true
+    disk:
+      name: image-data
+      mountPath: /var/data
+      sizeGB: 5

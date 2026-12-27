@@ -1,0 +1,419 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Image Hosting — Direct Links</title>
+<style>
+  :root{
+    --bg:#0b0b14; --card:rgba(255,255,255,.045); --card2:rgba(255,255,255,.07);
+    --border:rgba(255,255,255,.09); --text:#f2f2fa; --muted:#a2a2bc;
+    --grad:linear-gradient(135deg,#7c3aed,#2563eb); --accent:#8b5cf6;
+    --ok:#34d399; --err:#fb7185; --radius:18px;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--text);min-height:100vh}
+  body::before{content:"";position:fixed;inset:0;pointer-events:none;
+    background:radial-gradient(700px 400px at 15% -5%,rgba(124,58,237,.35),transparent 60%),
+               radial-gradient(700px 400px at 90% 0%,rgba(37,99,235,.30),transparent 60%)}
+  .wrap{position:relative;max-width:1080px;margin:0 auto;padding:28px 16px 60px}
+  header{text-align:center;padding:18px 0 26px}
+  header h1{font-size:clamp(28px,5vw,42px);letter-spacing:-.02em}
+  header h1 span{background:var(--grad);-webkit-background-clip:text;background-clip:text;color:transparent}
+  header p{color:var(--muted);margin-top:8px;font-size:15px}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+  @media(max-width:820px){.grid{grid-template-columns:1fr}}
+  .card{background:var(--card);border:1px solid var(--border);border-radius:var(--radius);
+        padding:20px;backdrop-filter:blur(12px);animation:rise .45s ease both}
+  .card.wide{grid-column:1/-1}
+  @keyframes rise{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
+  .card h2{font-size:16px;margin-bottom:4px;display:flex;align-items:center;gap:8px}
+  .card .sub{color:var(--muted);font-size:13px;margin-bottom:14px;line-height:1.5}
+  label{display:block;font-size:12.5px;color:var(--muted);margin:12px 0 6px;font-weight:600;letter-spacing:.02em}
+  input[type=text],input[type=url],input[type=password],select{
+    width:100%;background:rgba(0,0,0,.35);border:1px solid var(--border);border-radius:12px;
+    color:var(--text);padding:11px 13px;font-size:14px;outline:none;transition:border-color .2s}
+  input:focus,select:focus{border-color:var(--accent)}
+  select option{background:#151522}
+  .row{display:flex;gap:10px}.row>*{flex:1}
+  button{cursor:pointer;border:none;border-radius:12px;font-size:14px;font-weight:600;
+         padding:11px 18px;color:#fff;background:var(--grad);transition:transform .15s,opacity .15s}
+  button:hover{transform:translateY(-1px)} button:disabled{opacity:.45;cursor:not-allowed;transform:none}
+  button.ghost{background:var(--card2);border:1px solid var(--border);color:var(--text)}
+  button.small{padding:7px 12px;font-size:12.5px;border-radius:9px;flex:none}
+  .drop{border:2px dashed rgba(139,92,246,.45);border-radius:var(--radius);padding:34px 16px;
+        text-align:center;cursor:pointer;transition:.2s;background:rgba(124,58,237,.05)}
+  .drop:hover,.drop.over{border-color:var(--accent);background:rgba(124,58,237,.13)}
+  .drop .big{font-size:34px}.drop p{color:var(--muted);font-size:13.5px;margin-top:8px;line-height:1.6}
+  .drop b{color:var(--text)}
+  .queue{display:flex;flex-direction:column;gap:10px;margin-top:14px}
+  .qitem{display:flex;gap:12px;background:rgba(0,0,0,.28);border:1px solid var(--border);
+         border-radius:14px;padding:10px;align-items:flex-start}
+  .qitem img{width:62px;height:62px;object-fit:cover;border-radius:10px;flex:none;background:#000}
+  .qitem .meta{flex:1;min-width:0}
+  .qitem .fname{font-size:13px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .qitem input{margin-top:6px;padding:8px 10px;font-size:13px}
+  .bar{height:6px;background:rgba(255,255,255,.09);border-radius:99px;margin-top:9px;overflow:hidden;display:none}
+  .bar i{display:block;height:100%;width:0;background:var(--grad);border-radius:99px;transition:width .2s}
+  .status{font-size:12.5px;margin-top:7px;color:var(--muted)}
+  .status.ok{color:var(--ok)}.status.err{color:var(--err)}
+  .seg{display:flex;background:rgba(0,0,0,.35);border:1px solid var(--border);border-radius:12px;padding:4px;gap:4px}
+  .seg button{flex:1;background:transparent;color:var(--muted);padding:9px 6px;font-size:13px;border-radius:9px}
+  .seg button.active{background:var(--grad);color:#fff}
+  .linkbox{margin-top:12px;background:rgba(0,0,0,.32);border:1px solid var(--border);border-radius:14px;padding:13px}
+  .linkbox .tag{font-size:11px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--accent)}
+  .linkrow{display:flex;gap:8px;align-items:center;margin-top:6px}
+  .linkrow code{flex:1;min-width:0;font-size:12.5px;word-break:break-all;color:#dbeafe;line-height:1.5}
+  .preview-code{font-size:12.5px;color:#dbeafe;word-break:break-all;line-height:1.7;
+    background:rgba(0,0,0,.32);border:1px solid var(--border);border-radius:12px;padding:11px 13px;margin-top:12px}
+  .history{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:14px}
+  .hitem{background:rgba(0,0,0,.28);border:1px solid var(--border);border-radius:14px;overflow:hidden}
+  .hitem img{width:100%;height:150px;object-fit:cover;display:block;background:#000}
+  .hitem .body{padding:11px 12px}
+  .hitem .name{font-size:13.5px;font-weight:600;word-break:break-all}
+  .hitem .info{font-size:12px;color:var(--muted);margin:4px 0 10px}
+  .hitem .btns{display:flex;gap:6px;flex-wrap:wrap}
+  .empty{color:var(--muted);font-size:14px;text-align:center;padding:26px 10px}
+  #toast{position:fixed;left:50%;bottom:24px;transform:translate(-50%,80px);background:#1c1c2e;
+    border:1px solid var(--border);color:var(--text);padding:12px 20px;border-radius:99px;
+    font-size:14px;transition:transform .3s;z-index:50;box-shadow:0 12px 40px rgba(0,0,0,.5);max-width:92vw;text-align:center}
+  #toast.show{transform:translate(-50%,0)}
+  .mt{margin-top:14px}.full{width:100%}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>Image <span>Hosting</span></h1>
+    <p>Upload an image, get a direct link that opens the image itself. JPG · JPEG · PNG · WEBP</p>
+  </header>
+
+  <div class="grid">
+    <!-- 1. Upload -->
+    <section class="card wide">
+      <h2>📤 Image Upload</h2>
+      <p class="sub">Drag &amp; drop, tap to browse, or paste an image. Multiple images are supported — rename any of them before uploading.</p>
+      <div class="drop" id="drop">
+        <div class="big">🖼️</div>
+        <p><b>Drop images here</b> or tap to choose from your device<br><span id="limitNote"></span></p>
+      </div>
+      <input type="file" id="fileInput" accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp" multiple hidden>
+      <div class="queue" id="queue"></div>
+      <button class="full mt" id="uploadBtn" disabled>Upload images</button>
+    </section>
+
+    <!-- 2. Upload from URL -->
+    <section class="card">
+      <h2>🔗 Upload From URL</h2>
+      <p class="sub">Paste a direct image URL and it will be downloaded, checked, and re-hosted here.</p>
+      <label for="urlInput">Image URL</label>
+      <input type="url" id="urlInput" placeholder="https://example.com/photo.png">
+      <label for="urlName">Custom filename (optional)</label>
+      <input type="text" id="urlName" placeholder="Leave empty to use the original name">
+      <div class="bar" id="urlBar"><i style="width:60%"></i></div>
+      <p class="status" id="urlStatus"></p>
+      <button class="full mt" id="urlBtn">Fetch &amp; host this image</button>
+    </section>
+
+    <!-- 3+4+5. Format, version, domain -->
+    <section class="card">
+      <h2>⚙️ Link Settings</h2>
+      <p class="sub">Choose which link formats to show, the CSH version, and the main domain used in every generated link.</p>
+
+      <label>URL format</label>
+      <div class="seg" id="formatSeg">
+        <button data-f="both" class="active">Both formats</button>
+        <button data-f="local">Local / IND</button>
+        <button data-f="csh">OB56 / CSH</button>
+      </div>
+
+      <div class="row">
+        <div>
+          <label for="versionSelect">Version</label>
+          <select id="versionSelect">
+            <option>OB56</option><option>OB55</option><option>OB54</option>
+            <option>OB53</option><option value="__custom">Custom…</option>
+          </select>
+        </div>
+        <div>
+          <label for="versionInput">Version value</label>
+          <input type="text" id="versionInput" value="OB56" maxlength="32">
+        </div>
+      </div>
+
+      <label for="domainInput">Main domain</label>
+      <input type="text" id="domainInput" placeholder="https://cdn.example.com">
+      <label for="tokenInput">Admin token (only if the server requires one)</label>
+      <input type="password" id="tokenInput" placeholder="Optional">
+      <button class="ghost full mt" id="saveSettingsBtn">Save domain &amp; version</button>
+      <div class="preview-code" id="linkPreview"></div>
+    </section>
+
+    <!-- 6. Generated links -->
+    <section class="card wide" id="resultsCard" hidden>
+      <h2>✅ Generated Direct Links</h2>
+      <p class="sub">These links open the actual uploaded image. Copy either format.</p>
+      <div id="results"></div>
+    </section>
+
+    <!-- 7+8. Preview + history -->
+    <section class="card wide">
+      <h2>🕘 Upload History</h2>
+      <p class="sub">Everything hosted on this server, newest first.</p>
+      <div class="history" id="history"><div class="empty">Loading…</div></div>
+    </section>
+  </div>
+</div>
+<div id="toast"></div>
+
+<script>
+const $ = s => document.querySelector(s);
+const state = { queue: [], format: "both", domain: location.origin, maxMb: 20 };
+const token = () => $("#tokenInput").value.trim();
+const headers = () => token() ? { "X-Admin-Token": token() } : {};
+const version = () => ($("#versionInput").value.trim() || "OB56").replace(/[^A-Za-z0-9._-]/g, "");
+
+function toast(msg){ const t=$("#toast"); t.textContent=msg; t.classList.add("show");
+  clearTimeout(t._h); t._h=setTimeout(()=>t.classList.remove("show"),2600); }
+
+async function copyText(text, btn){
+  try { await navigator.clipboard.writeText(text); }
+  catch { const ta=document.createElement("textarea"); ta.value=text; document.body.appendChild(ta);
+          ta.select(); document.execCommand("copy"); ta.remove(); }
+  if(btn){ const old=btn.textContent; btn.textContent="Copied ✓"; setTimeout(()=>btn.textContent=old,1500); }
+  toast("Link copied");
+}
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const fmtSize = b => b<1024 ? b+" B" : b<1048576 ? (b/1024).toFixed(1)+" KB" : (b/1048576).toFixed(2)+" MB";
+
+function linksHtml(item){
+  const showLocal = state.format !== "csh", showCsh = state.format !== "local";
+  let h = "";
+  if(showLocal) h += `<div class="linkbox"><div class="tag">Format 1 · Local / IND</div>
+    <div class="linkrow"><code>${esc(item.links.local)}</code>
+    <button class="small" data-copy="${esc(item.links.local)}">Copy</button></div></div>`;
+  if(showCsh) h += `<div class="linkbox"><div class="tag">Format 2 · ${esc(version())} / CSH</div>
+    <div class="linkrow"><code>${esc(item.links.csh)}</code>
+    <button class="small" data-copy="${esc(item.links.csh)}">Copy</button></div></div>`;
+  return h;
+}
+document.addEventListener("click", e => {
+  const b = e.target.closest("[data-copy]");
+  if(b) copyText(b.dataset.copy, b);
+});
+
+function updatePreview(){
+  const first = state.queue.find(q => q.status !== "done");
+  const name = first ? (first.customName || first.file.name) : "Winterlands.png";
+  const clean = name.replace(/\.[^.]+$/, "") + (/\.(jpe?g|png|webp)$/i.test(name) ? name.match(/\.[^.]+$/)[0].toLowerCase() : ".png");
+  const domain = ($("#domainInput").value.trim() || state.domain).replace(/\/+$/,"");
+  $("#linkPreview").innerHTML =
+    `Format 1<br>${esc(domain)}/common/Local/IND/config/${esc(clean)}<br><br>` +
+    `Format 2<br>${esc(domain)}/common/${esc(version())}/CSH/${esc(clean)}`;
+}
+
+/* ---------- queue / drag & drop ---------- */
+const drop = $("#drop"), fileInput = $("#fileInput");
+drop.onclick = () => fileInput.click();
+["dragenter","dragover"].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add("over"); }));
+["dragleave","drop"].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove("over"); }));
+drop.addEventListener("drop", e => addFiles(e.dataTransfer.files));
+fileInput.onchange = () => { addFiles(fileInput.files); fileInput.value = ""; };
+document.addEventListener("paste", e => {
+  const files = [...(e.clipboardData?.files || [])].filter(f => f.type.startsWith("image/"));
+  if(files.length) addFiles(files);
+});
+
+function addFiles(fileList){
+  for(const file of fileList){
+    if(!/\.(jpe?g|png|webp)$/i.test(file.name) && !["image/jpeg","image/png","image/webp"].includes(file.type)){
+      toast(`Skipped ${file.name} — only JPG, JPEG, PNG, WEBP`); continue;
+    }
+    if(file.size > state.maxMb * 1048576){ toast(`Skipped ${file.name} — over ${state.maxMb} MB`); continue; }
+    state.queue.push({ file, customName: "", status: "ready", progress: 0, error: "",
+                       preview: URL.createObjectURL(file) });
+  }
+  renderQueue(); updatePreview();
+}
+
+function renderQueue(){
+  const q = $("#queue");
+  q.innerHTML = state.queue.map((item, i) => `
+    <div class="qitem">
+      <img src="${item.preview}" alt="">
+      <div class="meta">
+        <div class="fname">${esc(item.file.name)} · ${fmtSize(item.file.size)}</div>
+        <input type="text" placeholder="Custom filename (optional)" value="${esc(item.customName)}"
+               data-name="${i}" ${item.status==="done"||item.status==="uploading" ? "disabled":""}>
+        <div class="bar" style="display:${item.status==="uploading"?"block":"none"}"><i style="width:${item.progress}%"></i></div>
+        <p class="status ${item.status==="done"?"ok":item.status==="error"?"err":""}">
+          ${item.status==="done" ? "Uploaded ✓" : item.status==="error" ? esc(item.error)
+            : item.status==="uploading" ? `Uploading… ${item.progress}%` : "Ready"}</p>
+      </div>
+      ${item.status!=="uploading" ? `<button class="ghost small" data-remove="${i}">✕</button>` : ""}
+    </div>`).join("");
+  q.querySelectorAll("[data-name]").forEach(inp => inp.oninput = () => {
+    state.queue[+inp.dataset.name].customName = inp.value; updatePreview();
+  });
+  q.querySelectorAll("[data-remove]").forEach(btn => btn.onclick = () => {
+    state.queue.splice(+btn.dataset.remove, 1); renderQueue(); updatePreview();
+  });
+  const pending = state.queue.filter(i => i.status === "ready" || i.status === "error").length;
+  $("#uploadBtn").disabled = pending === 0;
+  $("#uploadBtn").textContent = pending ? `Upload ${pending} image${pending>1?"s":""}` : "Upload images";
+}
+
+function uploadOne(item){
+  return new Promise(resolve => {
+    const fd = new FormData();
+    fd.append("files", item.file);
+    if(item.customName.trim()) fd.append("custom_filename", item.customName.trim());
+    fd.append("version", version());
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", "/api/upload");
+    if(token()) xhr.setRequestHeader("X-Admin-Token", token());
+    xhr.upload.onprogress = e => {
+      if(e.lengthComputable){ item.progress = Math.round(e.loaded / e.total * 100); renderQueue(); }
+    };
+    xhr.onload = () => {
+      let data = {}; try { data = JSON.parse(xhr.responseText); } catch {}
+      if(xhr.status >= 200 && xhr.status < 300 && data.uploaded?.length){
+        item.status = "done"; item.result = data.uploaded[0];
+      } else {
+        item.status = "error";
+        item.error = data.errors?.[0]?.error || data.detail || `Upload failed (HTTP ${xhr.status})`;
+      }
+      renderQueue(); resolve();
+    };
+    xhr.onerror = () => { item.status="error"; item.error="Network error — is the server reachable?";
+                           renderQueue(); resolve(); };
+    item.status = "uploading"; item.progress = 0; renderQueue();
+    xhr.send(fd);
+  });
+}
+
+$("#uploadBtn").onclick = async () => {
+  $("#uploadBtn").disabled = true;
+  const done = [];
+  for(const item of state.queue){
+    if(item.status === "ready" || item.status === "error"){
+      await uploadOne(item);
+      if(item.result) done.push(item.result);
+    }
+  }
+  if(done.length){ showResults(done); loadHistory(); toast(`${done.length} image${done.length>1?"s":""} hosted ✓`); }
+  renderQueue();
+};
+
+/* ---------- upload from URL ---------- */
+$("#urlBtn").onclick = async () => {
+  const url = $("#urlInput").value.trim(), status = $("#urlStatus");
+  if(!url){ status.textContent = "Paste an image URL first."; status.className = "status err"; return; }
+  $("#urlBtn").disabled = true; $("#urlBar").style.display = "block";
+  status.textContent = "Fetching image…"; status.className = "status";
+  try {
+    const res = await fetch("/api/upload-url", { method: "POST",
+      headers: { "Content-Type": "application/json", ...headers() },
+      body: JSON.stringify({ url, custom_filename: $("#urlName").value.trim() || null, version: version() }) });
+    const data = await res.json().catch(() => ({}));
+    if(!res.ok || !data.uploaded?.length) throw new Error(data.detail || data.errors?.[0]?.error || `HTTP ${res.status}`);
+    status.textContent = "Hosted ✓"; status.className = "status ok";
+    showResults(data.uploaded); loadHistory(); toast("Image hosted ✓");
+  } catch(err) {
+    status.textContent = err.message; status.className = "status err";
+  } finally { $("#urlBtn").disabled = false; $("#urlBar").style.display = "none"; }
+};
+
+/* ---------- results & history ---------- */
+function showResults(items){
+  $("#resultsCard").hidden = false;
+  $("#results").innerHTML = items.map(item => `
+    <div style="margin-bottom:18px">
+      <div class="row" style="align-items:center">
+        <img src="${esc(item.links.local)}" alt="" style="width:72px;height:72px;object-fit:cover;border-radius:12px;flex:none">
+        <div><b>${esc(item.filename)}</b>
+          <div class="status">${item.width}×${item.height} · ${fmtSize(item.size_bytes)}${item.renamed ? " · renamed to avoid a duplicate" : ""}</div>
+        </div>
+      </div>
+      ${linksHtml(item)}
+    </div>`).join("");
+  $("#resultsCard").scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+async function loadHistory(){
+  try {
+    const res = await fetch("/api/images");
+    const { images } = await res.json();
+    const box = $("#history");
+    if(!images.length){ box.innerHTML = `<div class="empty">No images yet — upload your first one above.</div>`; return; }
+    box.innerHTML = images.map(item => `
+      <div class="hitem">
+        <a href="${esc(item.links.local)}" target="_blank" rel="noopener"><img loading="lazy" src="${esc(item.links.local)}" alt="${esc(item.filename)}"></a>
+        <div class="body">
+          <div class="name">${esc(item.filename)}</div>
+          <div class="info">${item.width}×${item.height} · ${fmtSize(item.size_bytes)} · ${new Date(item.created_at).toLocaleString()}</div>
+          <div class="btns">
+            ${state.format!=="csh" ? `<button class="small" data-copy="${esc(item.links.local)}">Copy Local</button>` : ""}
+            ${state.format!=="local" ? `<button class="small" data-copy="${esc(item.links.csh)}">Copy CSH</button>` : ""}
+            <button class="ghost small" data-delete="${esc(item.filename)}">Delete</button>
+          </div>
+        </div>
+      </div>`).join("");
+    box.querySelectorAll("[data-delete]").forEach(btn => btn.onclick = async () => {
+      if(!confirm(`Delete ${btn.dataset.delete}? Its links will stop working.`)) return;
+      const res = await fetch("/api/images/" + encodeURIComponent(btn.dataset.delete),
+                               { method: "DELETE", headers: headers() });
+      if(res.ok){ toast("Deleted"); loadHistory(); }
+      else { const d = await res.json().catch(()=>({})); toast(d.detail || "Delete failed"); }
+    });
+  } catch { $("#history").innerHTML = `<div class="empty">Could not load history.</div>`; }
+}
+
+/* ---------- settings ---------- */
+$("#formatSeg").addEventListener("click", e => {
+  const btn = e.target.closest("button"); if(!btn) return;
+  state.format = btn.dataset.f;
+  document.querySelectorAll("#formatSeg button").forEach(b => b.classList.toggle("active", b === btn));
+  loadHistory();
+});
+$("#versionSelect").onchange = e => {
+  if(e.target.value !== "__custom"){ $("#versionInput").value = e.target.value; updatePreview(); }
+  else $("#versionInput").focus();
+};
+$("#versionInput").oninput = () => {
+  const sel = $("#versionSelect");
+  sel.value = [...sel.options].some(o => o.value === version()) ? version() : "__custom";
+  updatePreview();
+};
+$("#domainInput").oninput = updatePreview;
+$("#tokenInput").value = localStorage.getItem("adminToken") || "";
+$("#tokenInput").oninput = e => localStorage.setItem("adminToken", e.target.value);
+
+$("#saveSettingsBtn").onclick = async () => {
+  try {
+    const res = await fetch("/api/settings", { method: "PUT",
+      headers: { "Content-Type": "application/json", ...headers() },
+      body: JSON.stringify({ main_domain: $("#domainInput").value.trim(), default_version: version() }) });
+    const data = await res.json().catch(() => ({}));
+    if(!res.ok) throw new Error(data.detail || `HTTP ${res.status}`);
+    state.domain = data.effective_domain;
+    $("#domainInput").value = data.main_domain || "";
+    updatePreview(); loadHistory(); toast("Settings saved — links now use " + data.effective_domain);
+  } catch(err) { toast(err.message); }
+};
+
+(async function init(){
+  try {
+    const s = await (await fetch("/api/settings")).json();
+    state.domain = s.effective_domain; state.maxMb = s.max_upload_mb;
+    $("#domainInput").value = s.main_domain || "";
+    $("#domainInput").placeholder = s.effective_domain + "  (current)";
+    $("#versionInput").value = s.default_version || "OB56";
+    $("#versionInput").dispatchEvent(new Event("input"));
+    $("#limitNote").textContent = `JPG, JPEG, PNG or WEBP · up to ${s.max_upload_mb} MB each`;
+  } catch {}
+  updatePreview(); renderQueue(); loadHistory();
+})();
+</script>
+</body>
+</html>

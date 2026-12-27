@@ -1,0 +1,493 @@
+"""
+Modern Image Hosting — FastAPI backend.
+
+Upload an image (file or URL), it is validated, stored on disk, recorded in
+SQLite, and served publicly at BOTH of these direct-link formats:
+
+    {MAIN_DOMAIN}/common/Local/IND/config/{filename}
+    {MAIN_DOMAIN}/common/{VERSION}/CSH/{filename}      (VERSION default: OB56)
+
+Configuration is via environment variables (see .env.example). The main
+domain can also be changed at runtime from the dashboard's Main Domain
+Settings card; that value is stored in the database and wins over the env
+var. If neither is set, links are built from the incoming request's origin,
+so the app works out of the box on localhost and behind a proxy.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import io
+import ipaddress
+import os
+import re
+import secrets
+import socket
+import sqlite3
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import quote, unquote, urlparse
+
+import httpx
+from fastapi import FastAPI, File, Form, Header, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, Response
+from PIL import Image, UnidentifiedImageError
+from pydantic import BaseModel, Field
+
+BASE_DIR = Path(__file__).resolve().parent
+STATIC_DIR = BASE_DIR / "static"
+
+# Pillow format -> (canonical extension, media type)
+ALLOWED_FORMATS = {
+    "JPEG": ("jpg", "image/jpeg"),
+    "PNG": ("png", "image/png"),
+    "WEBP": ("webp", "image/webp"),
+}
+ALLOWED_EXTENSIONS = {"jpg", "jpeg", "png", "webp"}
+
+_lock = threading.Lock()
+
+
+# --------------------------------------------------------------------------
+# Helpers
+# --------------------------------------------------------------------------
+
+def sanitize_stem(name: str) -> str:
+    """Turn any user-supplied name into a safe filename stem (no extension)."""
+    name = unquote(name or "")
+    name = name.replace("\\", "/").split("/")[-1]          # strip any path
+    if "." in name:
+        name = name.rsplit(".", 1)[0]
+    name = re.sub(r"[^A-Za-z0-9._-]+", "-", name)           # spaces etc. -> -
+    name = re.sub(r"-{2,}", "-", name).strip("-._ ")
+    return name[:120] or "image"
+
+
+def sanitize_version(version: str | None) -> str:
+    version = re.sub(r"[^A-Za-z0-9._-]+", "", (version or "").strip())
+    return version[:32] or "OB56"
+
+
+def normalize_domain(domain: str) -> str:
+    domain = (domain or "").strip().rstrip("/")
+    if not domain:
+        return ""
+    if "://" not in domain:
+        domain = "https://" + domain
+    parsed = urlparse(domain)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise HTTPException(400, "Main domain must look like https://cdn.example.com")
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        raise HTTPException(400, "Main domain must be scheme + host only, with no path.")
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def inspect_image(data: bytes) -> tuple[str, str, int, int]:
+    """Validate real image content. Returns (extension, media_type, w, h)."""
+    try:
+        with Image.open(io.BytesIO(data)) as img:
+            fmt = img.format
+            img.verify()  # raises if the file is truncated / not really an image
+        with Image.open(io.BytesIO(data)) as img:
+            width, height = img.size
+    except (UnidentifiedImageError, OSError, ValueError):
+        raise HTTPException(400, "That file is not a valid image.")
+    if fmt not in ALLOWED_FORMATS:
+        raise HTTPException(
+            400, f"Only JPG, JPEG, PNG and WEBP images are allowed (got {fmt or 'unknown'})."
+        )
+    ext, media_type = ALLOWED_FORMATS[fmt]
+    return ext, media_type, width, height
+
+
+def access_denied_response() -> Response:
+    """S3-style XML error for links that don't exist / mistyped paths.
+
+    Served as application/xml with no stylesheet, so browsers render it
+    exactly like the reference screenshot ("This XML file does not appear
+    to have any style information associated with it..."). RequestId and
+    HostId are freshly random on every response, in the same formats:
+    32 uppercase hex characters, and 64 base64 characters.
+    """
+    request_id = "0000" + secrets.token_hex(14).upper()
+    host_id = base64.b64encode(secrets.token_bytes(48)).decode()
+    body = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        "<Error>"
+        "<Code>AccessDenied</Code>"
+        "<Message>Access Denied</Message>"
+        f"<RequestId>{request_id}</RequestId>"
+        f"<HostId>{host_id}</HostId>"
+        "</Error>"
+    )
+    return Response(
+        content=body,
+        status_code=403,
+        media_type="application/xml",
+        headers={"x-amz-request-id": request_id, "x-amz-id-2": host_id},
+    )
+
+
+def _host_is_public(hostname: str) -> bool:
+    """SSRF guard: refuse URLs that resolve to private/loopback addresses."""
+    try:
+        infos = socket.getaddrinfo(hostname, None)
+    except socket.gaierror:
+        return False
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+            return False
+    return True
+
+
+# --------------------------------------------------------------------------
+# Request models
+# --------------------------------------------------------------------------
+
+class UrlUpload(BaseModel):
+    url: str
+    custom_filename: str | None = None
+    version: str | None = None
+
+
+class SettingsUpdate(BaseModel):
+    main_domain: str = ""
+    default_version: str = Field(default="OB56")
+
+
+# --------------------------------------------------------------------------
+# App factory (so tests can point it at a temp directory)
+# --------------------------------------------------------------------------
+
+def create_app(
+    storage_dir: str | Path | None = None,
+    db_path: str | Path | None = None,
+    main_domain: str | None = None,
+    max_upload_mb: float | None = None,
+    admin_token: str | None = None,
+) -> FastAPI:
+    # On Vercel the project filesystem is read-only except /tmp, and /tmp is
+    # ephemeral: uploads survive only while the instance lives. Point
+    # STORAGE_DIR/DB_PATH at a persistent disk for permanent hosting.
+    default_data = Path("/tmp/image-hosting") if os.getenv("VERCEL") else BASE_DIR / "data"
+    storage = Path(storage_dir or os.getenv("STORAGE_DIR", default_data / "uploads"))
+    db_file = Path(db_path or os.getenv("DB_PATH", default_data / "images.db"))
+    env_domain = normalize_domain(
+        main_domain if main_domain is not None else os.getenv("MAIN_DOMAIN", "")
+    )
+    max_bytes = int((max_upload_mb or float(os.getenv("MAX_UPLOAD_MB", "20"))) * 1024 * 1024)
+    token = admin_token if admin_token is not None else os.getenv("ADMIN_TOKEN", "")
+
+    storage.mkdir(parents=True, exist_ok=True)
+    db_file.parent.mkdir(parents=True, exist_ok=True)
+
+    def db() -> sqlite3.Connection:
+        conn = sqlite3.connect(db_file)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    with db() as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS images (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                filename TEXT UNIQUE NOT NULL,
+                original_name TEXT NOT NULL,
+                extension TEXT NOT NULL,
+                media_type TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL,
+                width INTEGER,
+                height INTEGER,
+                sha256 TEXT NOT NULL,
+                source TEXT NOT NULL DEFAULT 'upload',
+                version TEXT NOT NULL DEFAULT 'OB56',
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            """
+        )
+
+    app = FastAPI(title="Image Hosting", version="1.0.0")
+
+    # -- settings ----------------------------------------------------------
+    def get_setting(key: str, default: str = "") -> str:
+        with db() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row else default
+
+    def set_setting(key: str, value: str) -> None:
+        with db() as conn:
+            conn.execute(
+                "INSERT INTO settings(key, value) VALUES(?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )
+
+    def effective_domain(request: Request) -> str:
+        configured = get_setting("main_domain") or env_domain
+        if configured:
+            return configured
+        # Behind a proxy (Vercel, nginx) the public origin arrives in the
+        # forwarded headers; request.base_url may show the internal one.
+        host = request.headers.get("x-forwarded-host") or request.headers.get("host")
+        if host:
+            proto = request.headers.get("x-forwarded-proto", request.url.scheme)
+            return f"{proto}://{host.split(',')[0].strip()}"
+        return str(request.base_url).rstrip("/")
+
+    def links_for(request: Request, filename: str, version: str) -> dict:
+        domain = effective_domain(request)
+        safe = quote(filename)
+        return {
+            "local": f"{domain}/common/Local/IND/config/{safe}",
+            "csh": f"{domain}/common/{sanitize_version(version)}/CSH/{safe}",
+        }
+
+    def require_token(x_admin_token: str | None) -> None:
+        if token and x_admin_token != token:
+            raise HTTPException(401, "A valid admin token is required for this action.")
+
+    # -- core save ---------------------------------------------------------
+    def save_image(
+        request: Request,
+        data: bytes,
+        original_name: str,
+        custom_filename: str | None,
+        version: str | None,
+        source: str,
+    ) -> dict:
+        if not data:
+            raise HTTPException(400, "The uploaded file is empty.")
+        if len(data) > max_bytes:
+            raise HTTPException(413, f"Image is larger than the {max_bytes // (1024*1024)} MB limit.")
+
+        ext, media_type, width, height = inspect_image(data)
+
+        # Keep .jpeg if the user/original name used it; otherwise canonical ext.
+        wanted = (custom_filename or original_name or "").lower()
+        if ext == "jpg" and wanted.endswith(".jpeg"):
+            ext = "jpeg"
+
+        stem = sanitize_stem(custom_filename or original_name or "image")
+        version = sanitize_version(version or get_setting("default_version", "OB56"))
+
+        with _lock:  # make the duplicate-name check + write atomic
+            filename = f"{stem}.{ext}"
+            counter = 1
+            while (storage / filename).exists():
+                filename = f"{stem}-{counter}.{ext}"
+                counter += 1
+            (storage / filename).write_bytes(data)
+            record = {
+                "filename": filename,
+                "original_name": original_name or filename,
+                "extension": ext,
+                "media_type": media_type,
+                "size_bytes": len(data),
+                "width": width,
+                "height": height,
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "source": source,
+                "version": version,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+            }
+            try:
+                with db() as conn:
+                    cur = conn.execute(
+                        "INSERT INTO images (filename, original_name, extension, media_type,"
+                        " size_bytes, width, height, sha256, source, version, created_at)"
+                        " VALUES (:filename, :original_name, :extension, :media_type,"
+                        " :size_bytes, :width, :height, :sha256, :source, :version, :created_at)",
+                        record,
+                    )
+                    record["id"] = cur.lastrowid
+            except Exception:
+                (storage / filename).unlink(missing_ok=True)
+                raise
+
+        record["links"] = links_for(request, filename, version)
+        record["renamed"] = filename != f"{stem}.{ext}"
+        return record
+
+    # -- routes ------------------------------------------------------------
+    @app.get("/", include_in_schema=False)
+    def index():
+        return FileResponse(STATIC_DIR / "index.html", media_type="text/html")
+
+    @app.get("/api/health")
+    def health():
+        return {"ok": True}
+
+    @app.get("/api/settings")
+    def read_settings(request: Request):
+        return {
+            "main_domain": get_setting("main_domain") or env_domain,
+            "effective_domain": effective_domain(request),
+            "default_version": get_setting("default_version", "OB56"),
+            "max_upload_mb": max_bytes // (1024 * 1024),
+            "token_required": bool(token),
+        }
+
+    @app.put("/api/settings")
+    def update_settings(
+        payload: SettingsUpdate,
+        request: Request,
+        x_admin_token: str | None = Header(default=None),
+    ):
+        require_token(x_admin_token)
+        set_setting("main_domain", normalize_domain(payload.main_domain))
+        set_setting("default_version", sanitize_version(payload.default_version))
+        return read_settings(request)
+
+    @app.post("/api/upload")
+    async def upload_files(
+        request: Request,
+        files: list[UploadFile] = File(...),
+        custom_filename: str | None = Form(default=None),
+        version: str | None = Form(default=None),
+        x_admin_token: str | None = Header(default=None),
+    ):
+        require_token(x_admin_token)
+        if not files:
+            raise HTTPException(400, "No files were uploaded.")
+        results, errors = [], []
+        for i, upload in enumerate(files):
+            try:
+                data = await upload.read()
+                # A single custom name applies to one file; with several
+                # files it becomes a prefix (name, name-1, name-2, ...).
+                custom = custom_filename
+                if custom and len(files) > 1 and i > 0:
+                    custom = f"{sanitize_stem(custom)}-{i}"
+                results.append(
+                    save_image(request, data, upload.filename or "image", custom, version, "upload")
+                )
+            except HTTPException as exc:
+                errors.append({"file": upload.filename, "error": exc.detail})
+        if not results:
+            return JSONResponse(status_code=400, content={"uploaded": [], "errors": errors})
+        return {"uploaded": results, "errors": errors}
+
+    @app.post("/api/upload-url")
+    async def upload_from_url(
+        payload: UrlUpload,
+        request: Request,
+        x_admin_token: str | None = Header(default=None),
+    ):
+        require_token(x_admin_token)
+        url = payload.url.strip()
+        data, final_url = b"", url
+        try:
+            # trust_env=False: ignore proxy env vars so fetches (and the SSRF
+            # check above) always apply to the real destination.
+            async with httpx.AsyncClient(timeout=30, follow_redirects=False, trust_env=False) as client:
+                for _ in range(6):  # manual redirects, re-validating each hop
+                    parsed = urlparse(url)
+                    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+                        raise HTTPException(400, "Enter a valid http(s) image URL.")
+                    if not _host_is_public(parsed.hostname):
+                        raise HTTPException(400, "That URL points to a private or unreachable host.")
+                    async with client.stream("GET", url, headers={"User-Agent": "ImageHosting/1.0"}) as resp:
+                        if resp.status_code in (301, 302, 303, 307, 308):
+                            location = resp.headers.get("location")
+                            if not location:
+                                raise HTTPException(502, "The image URL redirected without a target.")
+                            url = str(httpx.URL(url).join(location))
+                            continue
+                        if resp.status_code != 200:
+                            raise HTTPException(502, f"Could not fetch that URL (HTTP {resp.status_code}).")
+                        chunks, total = [], 0
+                        async for chunk in resp.aiter_bytes():
+                            total += len(chunk)
+                            if total > max_bytes:
+                                raise HTTPException(413, "That image is larger than the upload limit.")
+                            chunks.append(chunk)
+                        data, final_url = b"".join(chunks), url
+                        break
+                else:
+                    raise HTTPException(502, "That URL redirected too many times.")
+        except httpx.HTTPError as exc:
+            raise HTTPException(502, f"Could not fetch that URL: {exc.__class__.__name__}")
+
+        original = Path(urlparse(final_url).path).name or "image"
+        if "." not in original:
+            original += ".png"  # real extension is detected from content anyway
+        record = save_image(request, data, original, payload.custom_filename, payload.version, "url")
+        return {"uploaded": [record], "errors": []}
+
+    @app.get("/api/images")
+    def list_images(request: Request, limit: int = 100):
+        with db() as conn:
+            rows = conn.execute(
+                "SELECT * FROM images ORDER BY id DESC LIMIT ?", (min(max(limit, 1), 500),)
+            ).fetchall()
+        items = []
+        for row in rows:
+            item = dict(row)
+            item["links"] = links_for(request, item["filename"], item["version"])
+            items.append(item)
+        return {"images": items}
+
+    @app.delete("/api/images/{filename}")
+    def delete_image(filename: str, x_admin_token: str | None = Header(default=None)):
+        require_token(x_admin_token)
+        safe = Path(unquote(filename)).name
+        with db() as conn:
+            cur = conn.execute("DELETE FROM images WHERE filename = ?", (safe,))
+        if cur.rowcount == 0:
+            raise HTTPException(404, "Image not found.")
+        (storage / safe).unlink(missing_ok=True)
+        return {"deleted": safe}
+
+    # -- the two public direct-link formats --------------------------------
+    def serve(filename: str) -> Response:
+        safe = Path(unquote(filename)).name
+        if Path(safe).suffix.lower().lstrip(".") not in ALLOWED_EXTENSIONS:
+            return access_denied_response()
+        path = storage / safe
+        if not path.is_file():
+            return access_denied_response()
+        media = {"jpg": "image/jpeg", "jpeg": "image/jpeg",
+                 "png": "image/png", "webp": "image/webp"}[Path(safe).suffix.lower().lstrip(".")]
+        return FileResponse(
+            path,
+            media_type=media,
+            headers={"Cache-Control": "public, max-age=31536000, immutable",
+                     "Content-Disposition": f'inline; filename="{safe}"'},
+        )
+
+    @app.get("/common/Local/IND/config/{filename}", include_in_schema=False)
+    def serve_local(filename: str):
+        return serve(filename)
+
+    @app.get("/common/{version}/CSH/{filename}", include_in_schema=False)
+    def serve_csh(version: str, filename: str):
+        # Any version segment serves the file, so links keep working if the
+        # configured version changes later.
+        return serve(filename)
+
+    # Any other path on the domain — a mistyped word anywhere in the link,
+    # e.g. /common/Local/IND/confg/Winterlands.png or /wrong — gets the
+    # same XML AccessDenied error. Unknown /api/ paths stay JSON.
+    @app.api_route("/{path:path}", methods=["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH"],
+                   include_in_schema=False)
+    def unknown_path(path: str):
+        if path.startswith("api/"):
+            return JSONResponse(status_code=404, content={"detail": "Not found."})
+        return access_denied_response()
+
+    return app
+
+
+app = create_app()
+
+if __name__ == "__main__":
+    import uvicorn
+
+    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "8000")))
