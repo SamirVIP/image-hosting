@@ -148,7 +148,7 @@ class BlobStore:
         return headers
 
     def put(self, pathname: str, data: bytes, content_type: str,
-            overwrite: bool = False) -> dict:
+            overwrite: bool = False, cache_max_age: int = 31536000) -> dict:
         with httpx.Client(timeout=60, trust_env=False) as client:
             resp = client.put(
                 f"{self.api_url}/",
@@ -159,7 +159,7 @@ class BlobStore:
                     "x-add-random-suffix": "0",
                     "x-allow-overwrite": "1" if overwrite else "0",
                     "x-content-type": content_type,
-                    "x-cache-control-max-age": "31536000",
+                    "x-cache-control-max-age": str(cache_max_age),
                 }),
             )
         if resp.status_code not in (200, 201):
@@ -318,7 +318,7 @@ def create_app(
         _index_cache["data"] = index
         if blob is not None:
             blob.put("meta/index.json", json.dumps(index).encode(),
-                     "application/json", overwrite=True)
+                     "application/json", overwrite=True, cache_max_age=60)
 
     def get_setting(key: str, default: str = "") -> str:
         if blob is not None:

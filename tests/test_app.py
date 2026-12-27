@@ -156,7 +156,7 @@ class FakeBlobStore:
     def __init__(self):
         self.objects = {}  # pathname -> (data, content_type)
 
-    def put(self, pathname, data, content_type, overwrite=False):
+    def put(self, pathname, data, content_type, overwrite=False, **kwargs):
         if pathname in self.objects and not overwrite:
             raise Exception("already exists")
         self.objects[pathname] = (data, content_type)
