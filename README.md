@@ -73,10 +73,13 @@ Put nginx/Caddy in front for HTTPS on your domain, proxying to port 8000.
 Import the GitHub repo in Vercel (framework preset: **FastAPI**); `vercel.json`
 is included and `main.py` at the root is the entrypoint. Set
 `MAX_UPLOAD_MB=4` (Vercel Functions reject request bodies over ~4.5 MB) and
-`ADMIN_TOKEN` to a secret. **Warning:** Vercel storage is ephemeral — uploads
-live in `/tmp` and are lost when instances recycle or you redeploy, so links
-can break. Use Vercel for trying it out; use a host with a persistent disk
-(below) for permanent image links.
+`ADMIN_TOKEN` to a secret. **Storage:** add a **Vercel Blob** store to the
+project (Storage tab → Create → Blob, public access) — it sets
+`BLOB_READ_WRITE_TOKEN` automatically, and the app then stores images in
+Blob permanently, shared across instances, so direct links keep working.
+Without Blob, uploads fall back to ephemeral `/tmp` storage and links can
+randomly break when a request lands on a different instance. Large phone
+photos are compressed in the browser before upload to fit the 4.5 MB limit.
 
 ### Render
 

@@ -148,3 +148,53 @@ def test_missing_or_mistyped_link_shows_xml_access_denied(client):
     first = client.get("/common/OB56/CSH/nope.png").text
     second = client.get("/common/OB56/CSH/nope.png").text
     assert first != second
+
+
+class FakeBlobStore:
+    """In-memory stand-in with the same interface as BlobStore."""
+
+    def __init__(self):
+        self.objects = {}  # pathname -> (data, content_type)
+
+    def put(self, pathname, data, content_type, overwrite=False):
+        if pathname in self.objects and not overwrite:
+            raise Exception("already exists")
+        self.objects[pathname] = (data, content_type)
+        return {"url": f"https://blob.example/{pathname}", "pathname": pathname}
+
+    def list(self, prefix):
+        return [{"pathname": p, "url": f"https://blob.example/{p}",
+                 "size": len(d), "uploadedAt": "2026-12-27T00:00:00Z", "etag": "e1"}
+                for p, (d, _c) in sorted(self.objects.items()) if p.startswith(prefix)]
+
+    def delete(self, urls):
+        for url in urls:
+            self.objects.pop(url.replace("https://blob.example/", ""), None)
+
+    def get_bytes(self, url, etag=""):
+        return self.objects[url.replace("https://blob.example/", "")][0]
+
+
+def test_blob_storage_mode(tmp_path):
+    fake = FakeBlobStore()
+    app = create_app(storage_dir=tmp_path / "up", db_path=tmp_path / "db.sqlite",
+                     main_domain="https://leaksofff-img.vercel.app", blob_store=fake)
+    c = TestClient(app)
+    png = make_image("PNG")
+    res = c.post("/api/upload", files=[("files", ("Winterlands.png", png, "image/png"))])
+    assert res.status_code == 200, res.text
+    assert "images/Winterlands.png" in fake.objects
+    assert c.get("/common/Local/IND/config/Winterlands.png").content == png
+    assert c.get("/common/OB56/CSH/Winterlands.png").content == png
+    assert c.get("/common/OB56/CSH/nope.png").status_code == 403
+    history = c.get("/api/images").json()["images"]
+    assert [h["filename"] for h in history] == ["Winterlands.png"]
+    assert history[0]["width"] == 64
+    # duplicate gets renamed, settings persist in the blob index
+    again = c.post("/api/upload", files=[("files", ("Winterlands.png", png, "image/png"))])
+    assert again.json()["uploaded"][0]["filename"] == "Winterlands-1.png"
+    c.put("/api/settings", json={"main_domain": "https://leaksofff-img.vercel.app",
+                                 "default_version": "OB57"})
+    assert c.get("/api/settings").json()["default_version"] == "OB57"
+    assert c.delete("/api/images/Winterlands.png").status_code == 200
+    assert c.get("/common/OB56/CSH/Winterlands.png").status_code == 403

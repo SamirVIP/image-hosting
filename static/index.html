@@ -263,7 +263,32 @@ function renderQueue(){
   $("#uploadBtn").textContent = pending ? `Upload ${pending} image${pending>1?"s":""}` : "Upload images";
 }
 
-function uploadOne(item){
+async function shrinkIfNeeded(item){
+  const LIMIT = 3.8 * 1048576;
+  if(item.file.size <= LIMIT || !window.createImageBitmap) return;
+  item.status = "uploading"; item.progress = 0; renderQueue();
+  const note = document.querySelectorAll(".qitem .status")[state.queue.indexOf(item)];
+  if(note) note.textContent = "Compressing large photo…";
+  try {
+    const bmp = await createImageBitmap(item.file);
+    for(const [maxDim, quality] of [[2560,.85],[1920,.8],[1600,.75],[1280,.7]]){
+      const scale = Math.min(1, maxDim / Math.max(bmp.width, bmp.height));
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.round(bmp.width * scale);
+      canvas.height = Math.round(bmp.height * scale);
+      canvas.getContext("2d").drawImage(bmp, 0, 0, canvas.width, canvas.height);
+      const blob = await new Promise(r => canvas.toBlob(r, "image/jpeg", quality));
+      if(blob && (blob.size <= LIMIT || maxDim === 1280)){
+        item.file = new File([blob], item.file.name.replace(/\.[^.]+$/, "") + ".jpg",
+                             { type: "image/jpeg" });
+        break;
+      }
+    }
+  } catch { /* fall through and try the original file */ }
+}
+
+async function uploadOne(item){
+  await shrinkIfNeeded(item);
   return new Promise(resolve => {
     const fd = new FormData();
     fd.append("files", item.file);
@@ -281,7 +306,9 @@ function uploadOne(item){
         item.status = "done"; item.result = data.uploaded[0];
       } else {
         item.status = "error";
-        item.error = data.errors?.[0]?.error || data.detail || `Upload failed (HTTP ${xhr.status})`;
+        item.error = data.errors?.[0]?.error || data.detail ||
+          (xhr.status === 413 ? "Image too large for this server — try a smaller image."
+                              : `Upload failed (HTTP ${xhr.status})`);
       }
       renderQueue(); resolve();
     };
@@ -351,7 +378,7 @@ async function loadHistory(){
         <a href="${esc(item.links.local)}" target="_blank" rel="noopener"><img loading="lazy" src="${esc(item.links.local)}" alt="${esc(item.filename)}"></a>
         <div class="body">
           <div class="name">${esc(item.filename)}</div>
-          <div class="info">${item.width}×${item.height} · ${fmtSize(item.size_bytes)} · ${new Date(item.created_at).toLocaleString()}</div>
+          <div class="info">${item.width ? item.width+"×"+item.height+" · " : ""}${fmtSize(item.size_bytes)} · ${new Date(item.created_at).toLocaleString()}</div>
           <div class="btns">
             ${state.format!=="csh" ? `<button class="small" data-copy="${esc(item.links.local)}">Copy Local</button>` : ""}
             ${state.format!=="local" ? `<button class="small" data-copy="${esc(item.links.csh)}">Copy CSH</button>` : ""}

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import io
 import ipaddress
 import os
@@ -130,6 +131,78 @@ def access_denied_response() -> Response:
     )
 
 
+class BlobStore:
+    """Vercel Blob storage via its REST API (used when BLOB_READ_WRITE_TOKEN
+    is set, e.g. on Vercel where the local disk is ephemeral and each
+    instance has its own /tmp — images stored there randomly 403 when a
+    link lands on a different instance). Blob storage is permanent and
+    shared, so direct links keep working."""
+
+    def __init__(self, token: str, api_url: str = "https://blob.vercel-storage.com"):
+        self.token = token
+        self.api_url = api_url.rstrip("/")
+
+    def _headers(self, extra: dict | None = None) -> dict:
+        headers = {"Authorization": f"Bearer {self.token}", "x-api-version": "10"}
+        headers.update(extra or {})
+        return headers
+
+    def put(self, pathname: str, data: bytes, content_type: str,
+            overwrite: bool = False) -> dict:
+        with httpx.Client(timeout=60, trust_env=False) as client:
+            resp = client.put(
+                f"{self.api_url}/",
+                params={"pathname": pathname},
+                content=data,
+                headers=self._headers({
+                    "x-vercel-blob-access": "public",
+                    "x-add-random-suffix": "0",
+                    "x-allow-overwrite": "1" if overwrite else "0",
+                    "x-content-type": content_type,
+                    "x-cache-control-max-age": "31536000",
+                }),
+            )
+        if resp.status_code not in (200, 201):
+            raise HTTPException(502, f"Storage upload failed (HTTP {resp.status_code}).")
+        return resp.json()
+
+    def list(self, prefix: str) -> list[dict]:
+        blobs, cursor = [], None
+        with httpx.Client(timeout=30, trust_env=False) as client:
+            while True:
+                params = {"prefix": prefix, "limit": "1000"}
+                if cursor:
+                    params["cursor"] = cursor
+                resp = client.get(f"{self.api_url}/", params=params,
+                                  headers=self._headers())
+                if resp.status_code != 200:
+                    raise HTTPException(502, f"Storage list failed (HTTP {resp.status_code}).")
+                payload = resp.json()
+                blobs.extend(payload.get("blobs", []))
+                if not payload.get("hasMore"):
+                    return blobs
+                cursor = payload.get("cursor")
+
+    def delete(self, urls: list[str]) -> None:
+        if not urls:
+            return
+        with httpx.Client(timeout=30, trust_env=False) as client:
+            resp = client.post(f"{self.api_url}/delete", json={"urls": urls},
+                               headers=self._headers())
+        if resp.status_code != 200:
+            raise HTTPException(502, f"Storage delete failed (HTTP {resp.status_code}).")
+
+    def get_bytes(self, url: str, etag: str = "") -> bytes:
+        # Cache-bust with the etag so a deleted-then-reuploaded filename
+        # never serves stale CDN bytes.
+        fetch_url = f"{url}?etag={quote(etag)}" if etag else url
+        with httpx.Client(timeout=60, trust_env=False, follow_redirects=True) as client:
+            resp = client.get(fetch_url)
+        if resp.status_code != 200:
+            raise HTTPException(502, f"Storage read failed (HTTP {resp.status_code}).")
+        return resp.content
+
+
 def _host_is_public(hostname: str) -> bool:
     """SSRF guard: refuse URLs that resolve to private/loopback addresses."""
     try:
@@ -168,6 +241,7 @@ def create_app(
     main_domain: str | None = None,
     max_upload_mb: float | None = None,
     admin_token: str | None = None,
+    blob_store: BlobStore | None = None,
 ) -> FastAPI:
     # On Vercel the project filesystem is read-only except /tmp, and /tmp is
     # ephemeral: uploads survive only while the instance lives. Point
@@ -179,7 +253,11 @@ def create_app(
         main_domain if main_domain is not None else os.getenv("MAIN_DOMAIN", "")
     )
     max_bytes = int((max_upload_mb or float(os.getenv("MAX_UPLOAD_MB", "20"))) * 1024 * 1024)
-    token = admin_token if admin_token is not None else os.getenv("ADMIN_TOKEN", "")
+    token = (admin_token if admin_token is not None else os.getenv("ADMIN_TOKEN", "")).strip()
+    # Permanent shared storage when a Vercel Blob token is available.
+    blob = blob_store
+    if blob is None and os.getenv("BLOB_READ_WRITE_TOKEN"):
+        blob = BlobStore(os.environ["BLOB_READ_WRITE_TOKEN"])
 
     storage.mkdir(parents=True, exist_ok=True)
     db_file.parent.mkdir(parents=True, exist_ok=True)
@@ -215,13 +293,46 @@ def create_app(
 
     app = FastAPI(title="Image Hosting", version="1.0.0")
 
-    # -- settings ----------------------------------------------------------
+    # -- settings + metadata index -----------------------------------------
+    # With Blob storage, metadata (dimensions, original name, settings)
+    # lives in meta/index.json inside the blob store so it is shared by
+    # every instance. The blob listing itself is the source of truth for
+    # which images exist, so history is correct even if the index lags.
+    _index_cache: dict = {"data": None}
+
+    def read_index() -> dict:
+        if blob is None:
+            return {"images": [], "settings": {}}
+        try:
+            found = [b for b in blob.list("meta/index.json")
+                     if b.get("pathname") == "meta/index.json"]
+            if not found:
+                return {"images": [], "settings": {}}
+            data = json.loads(blob.get_bytes(found[0]["url"], found[0].get("etag", "")))
+            _index_cache["data"] = data
+            return data
+        except Exception:
+            return _index_cache["data"] or {"images": [], "settings": {}}
+
+    def write_index(index: dict) -> None:
+        _index_cache["data"] = index
+        if blob is not None:
+            blob.put("meta/index.json", json.dumps(index).encode(),
+                     "application/json", overwrite=True)
+
     def get_setting(key: str, default: str = "") -> str:
+        if blob is not None:
+            return read_index().get("settings", {}).get(key, default)
         with db() as conn:
             row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
         return row["value"] if row else default
 
     def set_setting(key: str, value: str) -> None:
+        if blob is not None:
+            index = read_index()
+            index.setdefault("settings", {})[key] = value
+            write_index(index)
+            return
         with db() as conn:
             conn.execute(
                 "INSERT INTO settings(key, value) VALUES(?, ?) "
@@ -280,10 +391,16 @@ def create_app(
         with _lock:  # make the duplicate-name check + write atomic
             filename = f"{stem}.{ext}"
             counter = 1
-            while (storage / filename).exists():
-                filename = f"{stem}-{counter}.{ext}"
-                counter += 1
-            (storage / filename).write_bytes(data)
+            if blob is not None:
+                existing = {b["pathname"].split("/", 1)[-1]
+                            for b in blob.list(f"images/{stem}")}
+                while filename in existing:
+                    filename = f"{stem}-{counter}.{ext}"
+                    counter += 1
+            else:
+                while (storage / filename).exists():
+                    filename = f"{stem}-{counter}.{ext}"
+                    counter += 1
             record = {
                 "filename": filename,
                 "original_name": original_name or filename,
@@ -297,19 +414,30 @@ def create_app(
                 "version": version,
                 "created_at": datetime.now(timezone.utc).isoformat(),
             }
-            try:
-                with db() as conn:
-                    cur = conn.execute(
-                        "INSERT INTO images (filename, original_name, extension, media_type,"
-                        " size_bytes, width, height, sha256, source, version, created_at)"
-                        " VALUES (:filename, :original_name, :extension, :media_type,"
-                        " :size_bytes, :width, :height, :sha256, :source, :version, :created_at)",
-                        record,
-                    )
-                    record["id"] = cur.lastrowid
-            except Exception:
-                (storage / filename).unlink(missing_ok=True)
-                raise
+            if blob is not None:
+                blob.put(f"images/{filename}", data, media_type)
+                index = read_index()
+                index["images"] = [r for r in index.get("images", [])
+                                    if r.get("filename") != filename] + [record]
+                try:
+                    write_index(index)
+                except Exception:
+                    pass  # image itself is stored; history derives from listing
+            else:
+                (storage / filename).write_bytes(data)
+                try:
+                    with db() as conn:
+                        cur = conn.execute(
+                            "INSERT INTO images (filename, original_name, extension, media_type,"
+                            " size_bytes, width, height, sha256, source, version, created_at)"
+                            " VALUES (:filename, :original_name, :extension, :media_type,"
+                            " :size_bytes, :width, :height, :sha256, :source, :version, :created_at)",
+                            record,
+                        )
+                        record["id"] = cur.lastrowid
+                except Exception:
+                    (storage / filename).unlink(missing_ok=True)
+                    raise
 
         record["links"] = links_for(request, filename, version)
         record["renamed"] = filename != f"{stem}.{ext}"
@@ -423,6 +551,27 @@ def create_app(
 
     @app.get("/api/images")
     def list_images(request: Request, limit: int = 100):
+        if blob is not None:
+            meta = {r["filename"]: r for r in read_index().get("images", [])}
+            items = []
+            for entry in blob.list("images/"):
+                filename = entry["pathname"].split("/", 1)[-1]
+                if not filename:
+                    continue
+                item = dict(meta.get(filename, {}))
+                item.update({
+                    "filename": filename,
+                    "original_name": item.get("original_name", filename),
+                    "extension": Path(filename).suffix.lstrip("."),
+                    "size_bytes": entry.get("size", item.get("size_bytes", 0)),
+                    "width": item.get("width"), "height": item.get("height"),
+                    "version": item.get("version", "OB56"),
+                    "created_at": item.get("created_at", entry.get("uploadedAt", "")),
+                })
+                item["links"] = links_for(request, filename, item["version"])
+                items.append(item)
+            items.sort(key=lambda i: i["created_at"], reverse=True)
+            return {"images": items[:min(max(limit, 1), 500)]}
         with db() as conn:
             rows = conn.execute(
                 "SELECT * FROM images ORDER BY id DESC LIMIT ?", (min(max(limit, 1), 500),)
@@ -438,6 +587,20 @@ def create_app(
     def delete_image(filename: str, x_admin_token: str | None = Header(default=None)):
         require_token(x_admin_token)
         safe = Path(unquote(filename)).name
+        if blob is not None:
+            found = [b for b in blob.list(f"images/{safe}")
+                     if b.get("pathname") == f"images/{safe}"]
+            if not found:
+                raise HTTPException(404, "Image not found.")
+            blob.delete([found[0]["url"]])
+            index = read_index()
+            index["images"] = [r for r in index.get("images", [])
+                                if r.get("filename") != safe]
+            try:
+                write_index(index)
+            except Exception:
+                pass
+            return {"deleted": safe}
         with db() as conn:
             cur = conn.execute("DELETE FROM images WHERE filename = ?", (safe,))
         if cur.rowcount == 0:
@@ -450,17 +613,22 @@ def create_app(
         safe = Path(unquote(filename)).name
         if Path(safe).suffix.lower().lstrip(".") not in ALLOWED_EXTENSIONS:
             return access_denied_response()
+        media = {"jpg": "image/jpeg", "jpeg": "image/jpeg",
+                 "png": "image/png", "webp": "image/webp"}[Path(safe).suffix.lower().lstrip(".")]
+        headers = {"Cache-Control": "public, max-age=31536000, immutable",
+                   "Content-Disposition": f'inline; filename="{safe}"'}
+        if blob is not None:
+            found = [b for b in blob.list(f"images/{safe}")
+                     if b.get("pathname") == f"images/{safe}"]
+            if not found:
+                return access_denied_response()
+            return Response(content=blob.get_bytes(found[0]["url"],
+                                                   found[0].get("etag", "")),
+                            media_type=media, headers=headers)
         path = storage / safe
         if not path.is_file():
             return access_denied_response()
-        media = {"jpg": "image/jpeg", "jpeg": "image/jpeg",
-                 "png": "image/png", "webp": "image/webp"}[Path(safe).suffix.lower().lstrip(".")]
-        return FileResponse(
-            path,
-            media_type=media,
-            headers={"Cache-Control": "public, max-age=31536000, immutable",
-                     "Content-Disposition": f'inline; filename="{safe}"'},
-        )
+        return FileResponse(path, media_type=media, headers=headers)
 
     @app.get("/common/Local/IND/config/{filename}", include_in_schema=False)
     def serve_local(filename: str):
